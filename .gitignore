@@ -1,0 +1,29 @@
+# Windows 系统文件
+Thumbs.db
+Desktop.ini
+*.lnk
+
+# 临时文件
+*.tmp
+*.temp
+*~
+.DS_Store
+
+# 编辑器
+.vscode/
+.idea/
+*.swp
+
+# 常见构建产物
+node_modules/
+dist/
+build/
+__pycache__/
+*.pyc
+
+# 密钥与敏感信息（千万别提交！）
+.env
+.env.local
+*.key
+*.pem
+secrets/
