@@ -14,7 +14,7 @@
 - [x] `git add` / `git commit` — 暂存与提交
 - [x] `git push` — 推送到远程仓库
 - [ ] `git pull` / `git fetch` — 拉取远程内容
-- [ ] `git branch` / `git checkout` — 分支操作
+- [x] `git branch` / `git checkout` — 分支操作
 - [ ] 冲突解决
 
 ## 目录结构
