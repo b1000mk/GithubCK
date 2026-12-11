@@ -128,10 +128,12 @@ async def run_session(args, api_key):
             print(f"[协议] 意外首事件: {ev.get('type')}")
         print("[协议] 会话已建立 (session.created)")
         # 设置翻译方向（language = 目标语言，源语言自动识别）
-        await ws.send(json.dumps({
-            "type": "session.update",
-            "session": {"translation": {"language": args.tgt}},
-        }))
+        upd = {"type": "session.update",
+               "session": {"translation": {"language": args.tgt}}}
+        if args.voice:
+            # voice 必须放在 session.audio.output.voice（放 translation 里会被服务端忽略）
+            upd["session"]["audio"] = {"output": {"voice": args.voice}}
+        await ws.send(json.dumps(upd))
         try:
             ev = json.loads(await asyncio.wait_for(ws.recv(), timeout=5))
             print(f"[协议] {ev.get('type')}")
@@ -238,6 +240,7 @@ async def main():
     ap.add_argument("--input", help="16kHz WAV 文件（测试用）")
     ap.add_argument("--ffmpeg", default=None)
     ap.add_argument("--tgt", default="zh", help="目标语言（zh/en，源语言自动识别）")
+    ap.add_argument("--voice", default=None, help="合成音色（默认 Tina；可试 Cherry/Serena/Ethan/Chelsie 等）")
     ap.add_argument("--playback-device", default=None, help="合成语音播放设备（mpv wasapi 名）")
     ap.add_argument("--out-pcm", default="ds_out.pcm")
     args = ap.parse_args()

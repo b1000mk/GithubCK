@@ -466,7 +466,7 @@ async def run_session(cfg, args):
                     if mpv:
                         playback = await asyncio.create_subprocess_exec(
                             mpv, "--no-terminal", "--no-video", "--cache=no",
-                            "--really-quiet", "--audio-buffer=0.1",
+                            "--really-quiet", "--audio-buffer=0.06",
                             "--demuxer=rawaudio",
                             "--demuxer-rawaudio-format=s16le",
                             "--demuxer-rawaudio-rate=16000",
