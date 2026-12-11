@@ -57,16 +57,25 @@ def find_python(name):
     return [int(x) for x in out.split() if x.strip().isdigit()]
 
 
-def find_helpers():
-    """残留的 mpv(播合成语音)和 ffmpeg(采集麦克风)"""
-    pids = []
+def helper_kw(name):
+    """每个实例的助手进程特征串(mpv 播放设备 / ffmpeg 采集设备)"""
+    if name == "speak":
+        return "a26cc4e6", "Pink"        # CABLE-A Input 播放 / Pink 麦克风采集
+    if name == "listen":
+        return "72ac5fdb", "CABLE-B"     # Realtek 播放 / CABLE-B 采集
+    return "demuxer=rawaudio", "dshow"   # 全量兜底
+
+
+def find_helpers(name=None):
+    """找翻译实例的 mpv(播合成语音)/ffmpeg(采麦克风);name=None 时全找"""
+    mpv_kw, ff_kw = helper_kw(name)
     out = _ps(
         "Get-CimInstance Win32_Process -Filter \"Name='mpv.exe' or Name='ffmpeg.exe'\" | "
-        "Where-Object { $_.CommandLine -match 'demuxer=rawaudio|dshow' } | "
+        "Where-Object { ($_.Name -eq 'mpv.exe' -and $_.CommandLine.Contains('" + mpv_kw + "')) "
+        "-or ($_.Name -eq 'ffmpeg.exe' -and $_.CommandLine.Contains('" + ff_kw + "')) } | "
         "Select-Object -ExpandProperty ProcessId"
     )
-    pids += [int(x) for x in out.split() if x.strip().isdigit()]
-    return pids
+    return [int(x) for x in out.split() if x.strip().isdigit()]
 
 
 def kill_pids(pids, label):
@@ -94,7 +103,7 @@ def start_one(name):
 
 
 def cmd_start(args):
-    which = args.which or ["speak", "listen"]
+    which = [args.which] if args.which else ["speak", "listen"]
     for n in which:
         start_one(n)
     time.sleep(4)
@@ -102,11 +111,13 @@ def cmd_start(args):
 
 
 def cmd_stop(args):
-    which = args.which or ["speak", "listen"]
+    which = [args.which] if args.which else ["speak", "listen"]
     for n in which:
         kill_pids(find_python(n), f"{n} (python)")
-    # 只杀残留播放/采集进程(不区分归属,翻译实例都停了就全清)
-    kill_pids(find_helpers(), "残留 mpv/ffmpeg")
+        kill_pids(find_helpers(n), f"{n} 的 mpv/ffmpeg")
+    # 全停时兜底清理任何残留助手
+    if not args.which:
+        kill_pids(find_helpers(None), "残留 mpv/ffmpeg")
     time.sleep(1)
     cmd_status(args)
 
@@ -118,7 +129,7 @@ def cmd_status(args):
         state = f"✅ 运行中 (PID {','.join(map(str, pids))})" if pids else "⭕ 未运行"
         print(f"{n:6s} {state}")
         running += pids
-    helpers = find_helpers()
+    helpers = find_helpers(None)
     # 只有 python 实例全停时,mpv/ffmpeg 才算残留
     if helpers and not running:
         print(f"残留   ⚠️  孤儿 mpv/ffmpeg: {','.join(map(str, helpers))}")
@@ -126,8 +137,11 @@ def cmd_status(args):
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description="翻译实例开关")
-    ap.add_argument("cmd", choices=["start", "stop", "status"])
+    ap.add_argument("cmd", choices=["start", "stop", "status", "speak", "listen"])
     ap.add_argument("which", nargs="?", choices=["speak", "listen"],
                     help="指定单个实例(默认两个)")
     args = ap.parse_args()
+    if args.cmd in ("speak", "listen"):
+        args.which = args.cmd
+        args.cmd = "start"
     {"start": cmd_start, "stop": cmd_stop, "status": cmd_status}[args.cmd](args)
