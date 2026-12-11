@@ -101,6 +101,7 @@ def build_schema():
 
     m = add_msg("Audio")
     add_field(m, "format", 4, F_STRING)
+    add_field(m, "codec", 5, F_STRING)
     add_field(m, "rate", 7, F_INT32)
     add_field(m, "bits", 8, F_INT32)
     add_field(m, "channel", 9, F_INT32)
@@ -139,7 +140,8 @@ def build_schema():
     )
 
 
-TranslateRequest, TranslateResponse, EVENTS = build_schema()
+TranslateRequest, TranslateResponse, _EVENT_DESCRIPTORS = build_schema()
+EVENTS = {k: v.number for k, v in _EVENT_DESCRIPTORS.items()}  # protobuf 7.x: 转成 int
 
 
 def load_config(path):
@@ -176,7 +178,8 @@ def make_request(event, session_id, seq, cfg, audio_bytes=b""):
     req.user.platform = "python-demo"
     req.user.sdk_version = "1.0"
     if event == "StartSession":
-        req.source_audio.format = "pcm"
+        req.source_audio.format = "wav"
+        req.source_audio.codec = "raw"
         req.source_audio.rate = 16000
         req.source_audio.bits = 16
         req.source_audio.channel = 1
@@ -299,6 +302,19 @@ async def main():
             await ws.send(make_request("StartSession", session_id, seq[0], cfg).SerializeToString())
             seq[0] += 1
 
+            # 按官方文档：必须等 SessionStarted 才能发音频
+            while True:
+                raw = await asyncio.wait_for(ws.recv(), timeout=15)
+                resp = TranslateResponse()
+                resp.ParseFromString(raw)
+                if resp.event == EVENTS["SessionStarted"]:
+                    print("[协议] 会话已建立 (SessionStarted)")
+                    break
+                if resp.event == EVENTS["SessionFailed"]:
+                    print(f"[协议] 会话失败 (SessionFailed): code={resp.response_meta.StatusCode} {resp.response_meta.Message}")
+                    return
+                print(f"[协议] 建联前事件: {resp.event}")
+
             with open(args.out_pcm, "wb") as out_pcm:
                 receiver = asyncio.create_task(handle_response(ws, out_pcm))
                 if args.mic:
@@ -317,6 +333,17 @@ async def main():
     except websockets.exceptions.InvalidStatus as e:
         resp = getattr(e, "response", None)
         print(f"[失败] WebSocket 升级被拒绝 (HTTP {getattr(resp, 'status_code', '?')})")
+        body = None
+        for attr in ("body",):
+            try:
+                b = getattr(resp, attr, None)
+                if b:
+                    body = b.decode("utf-8", errors="replace") if isinstance(b, (bytes, bytearray)) else str(b)
+                    break
+            except Exception:
+                pass
+        if body:
+            print(f"[服务器消息] {body[:500]}")
         print("      鉴权失败时：新控制台用 X-Api-Key；旧控制台用 X-Api-App-Id + X-Api-Access-Key")
         print("      请确认 config.json 的 app_key / access_key / resource_id 是否正确")
     except TimeoutError:
