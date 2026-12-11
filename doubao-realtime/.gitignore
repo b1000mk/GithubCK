@@ -1,0 +1,5 @@
+# 凭证与产物，严禁提交
+config.json
+*.pcm
+*.wav
+__pycache__/
