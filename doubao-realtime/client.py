@@ -17,6 +17,7 @@ import asyncio
 import json
 import os
 import sys
+import time
 import uuid
 import wave
 from pathlib import Path
@@ -57,9 +58,12 @@ def build_schema():
         ("SessionStarted", 150), ("SessionCanceled", 151), ("SessionFinished", 152),
         ("SessionFailed", 153), ("UsageResponse", 154), ("TaskRequest", 200),
         ("UpdateConfig", 201), ("ImageRequest", 202), ("AudioMuted", 250),
-        ("SayHello", 300), ("TTSResponse", 352), ("TTSEnded", 359),
+        ("SayHello", 300), ("TTSSentenceStart", 350), ("TTSSentenceEnd", 351),
+        ("TTSResponse", 352), ("TTSEnded", 359),
         ("ASRResponse", 451), ("ASREnded", 459),
-        ("SourceSubtitleResponse", 651), ("TranslationSubtitleResponse", 654),
+        ("SourceSubtitleStart", 650), ("SourceSubtitleResponse", 651),
+        ("SourceSubtitleEnd", 652),
+        ("TranslationSubtitleStart", 653), ("TranslationSubtitleResponse", 654),
         ("TranslationSubtitleEnd", 655),
     ]:
         v = en.value.add()
@@ -129,6 +133,8 @@ def build_schema():
     m.field[-1].type_name = ".ast.Type"
     add_field(m, "data", 3, F_BYTES)
     add_field(m, "text", 4, F_STRING)
+    add_field(m, "start_time", 5, F_INT32)
+    add_field(m, "end_time", 6, F_INT32)
     add_field(m, "spk_chg", 7, F_BOOL)
 
     pool = descriptor_pool.DescriptorPool()
@@ -189,6 +195,9 @@ def make_request(event, session_id, seq, cfg, audio_bytes=b""):
         # 指定公版音色可跳过"复刻输入音色"环节，TTS 更快更稳
         if cfg.get("speaker_id"):
             req.request.speaker_id = cfg["speaker_id"]
+        # 语速：-50(0.5x) ~ 100(2.0x)，0 为正常
+        if cfg.get("speech_rate") is not None:
+            req.request.speech_rate = int(cfg["speech_rate"])
         if cfg.get("mode") == "s2s":
             # s2s: 声明期望返回的合成语音格式
             req.target_audio.format = "pcm"
@@ -200,11 +209,44 @@ def make_request(event, session_id, seq, cfg, audio_bytes=b""):
     return req
 
 
+# 延迟测量状态（handle_response 内使用）
+_AUDIO_EPOCH_MONO = None      # 第一个音频包发出的单调时钟
+_SENT_END_MONO = None         # 收到 SourceSubtitleEnd(句尾) 的单调时钟
+_SENT_END_MS = None           # 该句音频结束时间（服务器时间戳）
+_SENT_START_MS = None         # 该句音频开始时间（服务器时间戳）
+_LAST_REAL_AUDIO_MONO = 0.0   # 最近一次真实音频到达时刻（feed_silence 用）
+_LAST_EVENT_MONO = 0.0        # 最近一次收到服务端消息（看门狗用）
+
+
+async def feed_silence(ws, session_id, cfg, seq):
+    """音频源暂停时补静音：VB-CABLE 采集端空闲时不产数据，
+    不给服务端喂静音的话 VAD 永远不判句尾，整条链会冻住"""
+    fired = False
+    try:
+        while True:
+            await asyncio.sleep(0.05)
+            if time.monotonic() - _LAST_REAL_AUDIO_MONO > 0.15:
+                if not fired:
+                    print("[补给] 音频源暂停，开始补静音让服务端收句")
+                    fired = True
+                await ws.send(make_request("TaskRequest", session_id, seq[0], cfg,
+                                           b"\x00" * CHUNK_BYTES).SerializeToString())
+                seq[0] += 1
+    except Exception as e:
+        print(f"[补给] 静音补给停止: {type(e).__name__}")
+
+
 async def handle_response(ws, out_pcm, playback=None):
     """接收服务端事件直到会话结束"""
+    global _AUDIO_EPOCH_MONO, _SENT_END_MONO, _SENT_END_MS, _SENT_START_MS, _LAST_EVENT_MONO
     async for raw in ws:
+        _LAST_EVENT_MONO = time.monotonic()
         resp = TranslateResponse()
-        resp.ParseFromString(raw)
+        try:
+            resp.ParseFromString(raw)
+        except Exception as e:
+            print(f"[协议] 无法解析的消息({len(raw)}B): {e}")
+            continue
         ev = resp.event
         if ev == EVENTS["SessionStarted"]:
             print("[协议] 会话已建立 (SessionStarted)")
@@ -213,14 +255,26 @@ async def handle_response(ws, out_pcm, playback=None):
         elif ev == EVENTS["ASRResponse"]:
             print(f"[识别] {resp.text}")
         elif ev == EVENTS["TranslationSubtitleResponse"]:
+            if _SENT_END_MONO is not None:
+                rec_ms = (time.monotonic() - _SENT_END_MONO) * 1000
+                spk_ms = (_SENT_END_MS or 0) - (_SENT_START_MS or 0)
+                print(f"[延迟] 说话 {spk_ms:.0f}ms + 识别翻译 {rec_ms:.0f}ms")
+                _SENT_END_MONO = None
             print(f"[译文] {resp.text}")
         elif ev == EVENTS["SourceSubtitleResponse"]:
             print(f"[原文] {resp.text}")
+        elif ev == EVENTS["SourceSubtitleEnd"]:
+            _SENT_END_MONO = time.monotonic()
+            _SENT_END_MS = resp.end_time
+            _SENT_START_MS = resp.start_time
         elif ev == EVENTS["TTSResponse"] and resp.data:
             out_pcm.write(resp.data)
-            if playback and playback.stdin:
+            if playback and playback.stdin and playback.returncode is None:
                 playback.stdin.write(resp.data)
-                await playback.stdin.drain()
+                try:
+                    await asyncio.wait_for(playback.stdin.drain(), timeout=0.5)
+                except Exception:
+                    pass  # 播放器管道堵塞时放弃，绝不让字幕线程卡死
         elif ev == EVENTS["UsageResponse"]:
             print(f"[用量] {resp.response_meta.Message}")
         elif ev == EVENTS["SessionFinished"]:
@@ -228,6 +282,8 @@ async def handle_response(ws, out_pcm, playback=None):
             return
         elif resp.text:
             print(f"[事件{ev}] {resp.text}")
+        else:
+            print(f"[事件{ev}]")
 
 
 async def feed_wav(ws, session_id, cfg, wav_path, seq):
@@ -253,18 +309,48 @@ async def feed_wav(ws, session_id, cfg, wav_path, seq):
 
 
 async def feed_mic(ws, session_id, cfg, ffmpeg_path, mic_device, seq):
+    global _AUDIO_EPOCH_MONO, _LAST_REAL_AUDIO_MONO
     cmd = [
         ffmpeg_path, "-loglevel", "error", "-f", "dshow",
         "-i", f"audio={mic_device}",
         "-ar", "16000", "-ac", "1", "-f", "s16le", "pipe:1",
     ]
-    proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE)
-    while True:
-        chunk = await proc.stdout.read(CHUNK_BYTES)
-        if not chunk:
-            break
-        await ws.send(make_request("TaskRequest", session_id, seq[0], cfg, chunk).SerializeToString())
-        seq[0] += 1
+    proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE,
+                                               stderr=asyncio.subprocess.PIPE)
+
+    async def _watch_stderr():
+        while True:
+            line = await proc.stderr.readline()
+            if not line:
+                break
+            print(f"[ffmpeg] {line.decode(errors='replace').strip()}")
+
+    stderr_task = asyncio.create_task(_watch_stderr())
+    try:
+        while True:
+            chunk = await proc.stdout.read(CHUNK_BYTES)
+            if not chunk:
+                code = await proc.wait()
+                print(f"[采集] ffmpeg 输出结束，退出码 {code}（采集中断！）")
+                break
+            if _AUDIO_EPOCH_MONO is None:
+                _AUDIO_EPOCH_MONO = time.monotonic()
+            _LAST_REAL_AUDIO_MONO = time.monotonic()
+            await ws.send(make_request("TaskRequest", session_id, seq[0], cfg, chunk).SerializeToString())
+            seq[0] += 1
+    finally:
+        try:
+            stderr_task.cancel()
+        except Exception:
+            pass
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            await proc.wait()
+        except Exception:
+            pass
 
 
 def find_ffmpeg():
@@ -290,6 +376,12 @@ def find_mpv():
 
 
 async def main():
+    # 控制台/日志统一 UTF-8，避免翻译文本中的特殊字符（如 ö、ø）触发 GBK 编码崩溃
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
     ap = argparse.ArgumentParser(description="豆包 AST v4 实时翻译最小客户端")
     ap.add_argument("--config", default="config.json")
     ap.add_argument("--input", help="16kHz 单声道 WAV 文件")
@@ -304,18 +396,21 @@ async def main():
                     help="s2s 合成语音实时播放目标（mpv 设备名；默认 CABLE-A Input 注入游戏）")
     ap.add_argument("--speaker", default="zh_male_jingqiangkanye_emo_mars_bigtts",
                     help="s2s 公版音色（留空则复刻说话人音色，延迟更高）")
+    ap.add_argument("--rate", type=int, default=0,
+                    help="合成语音语速：-50(0.5倍) ~ 100(2倍)，0 为正常")
     args = ap.parse_args()
 
     cfg = load_config(args.config)
     cfg.update({"source_language": args.src, "target_language": args.tgt, "mode": args.mode})
     if args.mode == "s2s":
         cfg["speaker_id"] = args.speaker
+        cfg["speech_rate"] = args.rate
 
     attempt = 0
     while True:
         attempt += 1
         if attempt > 1:
-            wait = min(2 ** attempt, 15)
+            wait = min(2 ** (attempt - 1), 15)
             print(f"[重连] {wait} 秒后第 {attempt} 次尝试...")
             await asyncio.sleep(wait)
         try:
@@ -358,6 +453,12 @@ async def run_session(cfg, args):
                     return
                 print(f"[协议] 建联前事件: {resp.event}")
 
+            global _AUDIO_EPOCH_MONO, _SENT_END_MONO, _SENT_END_MS, _SENT_START_MS
+            _AUDIO_EPOCH_MONO = None
+            _SENT_END_MONO = None
+            _SENT_END_MS = None
+            _SENT_START_MS = None
+
             with open(args.out_pcm, "wb") as out_pcm:
                 playback = None
                 if cfg.get("mode") == "s2s":
@@ -378,16 +479,56 @@ async def run_session(cfg, args):
                     else:
                         print("[提示] 未找到 mpv，合成语音仅保存文件")
                 receiver = asyncio.create_task(handle_response(ws, out_pcm, playback))
+                filler = None
                 if args.mic:
                     ff = args.ffmpeg or find_ffmpeg()
                     feeder = asyncio.create_task(feed_mic(ws, session_id, cfg, ff, args.mic_device, seq))
+                    filler = asyncio.create_task(feed_silence(ws, session_id, cfg, seq))
                 elif args.input:
                     feeder = asyncio.create_task(feed_wav(ws, session_id, cfg, args.input, seq))
                 else:
                     sys.exit("请指定 --input 或 --mic")
                 try:
-                    await feeder
+                    if args.mic:
+                        # 麦克风模式本应无限跑：任一端先结束都视为异常，
+                        # 抛出异常触发 main() 的自动重连。
+                        # 看门狗：30 秒无服务端消息 = 连接假死，强制重连
+                        async def watchdog():
+                            global _LAST_EVENT_MONO
+                            await asyncio.sleep(30)
+                            while True:
+                                if time.monotonic() - _LAST_EVENT_MONO > 30:
+                                    raise ConnectionResetError("30秒无服务端响应，触发重连")
+                                await asyncio.sleep(5)
+
+                        _LAST_EVENT_MONO = time.monotonic()
+                        watcher = asyncio.create_task(watchdog())
+                        done, pending = await asyncio.wait(
+                            {receiver, feeder, watcher}, return_when=asyncio.FIRST_COMPLETED)
+                        for t in pending:
+                            t.cancel()
+                        exc = None
+                        for t in done:
+                            e = t.exception()
+                            if e:
+                                exc = e
+                        if exc:
+                            raise exc
+                        raise ConnectionResetError("会话意外结束（采集或连接中断），触发重连")
+                    else:
+                        # 文件模式：正常流程 = 喂完 → FinishSession → 等收尾
+                        await feeder
+                        try:
+                            await ws.send(make_request("FinishSession", session_id, seq[0], cfg).SerializeToString())
+                        except Exception:
+                            pass
+                        try:
+                            await asyncio.wait_for(receiver, timeout=10)
+                        except asyncio.TimeoutError:
+                            print("[提示] 等待服务端收尾超时")
                 finally:
+                    if filler:
+                        filler.cancel()
                     if playback:
                         try:
                             playback.stdin.close()
@@ -397,11 +538,6 @@ async def run_session(cfg, args):
                             await asyncio.wait_for(playback.wait(), timeout=5)
                         except Exception:
                             playback.kill()
-                await ws.send(make_request("FinishSession", session_id, seq[0], cfg).SerializeToString())
-                try:
-                    await asyncio.wait_for(receiver, timeout=10)
-                except asyncio.TimeoutError:
-                    print("[提示] 等待服务端收尾超时")
     except websockets.exceptions.InvalidStatus as e:
         resp = getattr(e, "response", None)
         print(f"[失败] WebSocket 升级被拒绝 (HTTP {getattr(resp, 'status_code', '?')})")
