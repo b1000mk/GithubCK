@@ -36,7 +36,6 @@ F_BOOL = 8
 F_ENUM = 14
 F_MESSAGE = 11
 L_OPTIONAL = 1
-L_REPEATED = 3
 
 CHUNK_BYTES = 3200  # 100ms @ 16kHz 16bit 单声道
 
@@ -184,6 +183,12 @@ def make_request(event, session_id, seq, cfg, audio_bytes=b""):
         req.request.mode = cfg.get("mode", "s2t")
         req.request.source_language = cfg["source_language"]
         req.request.target_language = cfg["target_language"]
+        if cfg.get("mode") == "s2s":
+            # s2s: 声明期望返回的合成语音格式
+            req.target_audio.format = "pcm"
+            req.target_audio.rate = 16000
+            req.target_audio.bits = 16
+            req.target_audio.channel = 1
     elif audio_bytes:
         req.source_audio.binary_data = audio_bytes
     return req
@@ -199,7 +204,9 @@ async def handle_response(ws, out_pcm):
             print("[协议] 会话已建立 (SessionStarted)")
         elif ev == EVENTS["SessionFailed"]:
             print(f"[协议] 会话失败 (SessionFailed): {resp.response_meta.Message}")
-        elif ev == EVENTS["TranslationSubtitleResponse"] or resp.text:
+        elif ev == EVENTS["ASRResponse"]:
+            print(f"[识别] {resp.text}")
+        elif ev == EVENTS["TranslationSubtitleResponse"]:
             print(f"[译文] {resp.text}")
         elif ev == EVENTS["SourceSubtitleResponse"]:
             print(f"[原文] {resp.text}")
@@ -210,14 +217,23 @@ async def handle_response(ws, out_pcm):
         elif ev == EVENTS["SessionFinished"]:
             print("[协议] 会话已结束 (SessionFinished)")
             return
-        elif ev == EVENTS["ASRResponse"] and resp.text:
-            print(f"[识别] {resp.text}")
+        elif resp.text:
+            print(f"[事件{ev}] {resp.text}")
 
 
 async def feed_wav(ws, session_id, cfg, wav_path, seq):
-    with wave.open(str(wav_path), "rb") as w:
+    if not os.path.exists(wav_path):
+        print(f"[错误] 音频文件不存在: {wav_path}")
+        return
+    try:
+        w = wave.open(str(wav_path), "rb")
+    except wave.Error as e:
+        print(f"[错误] 无法读取 WAV: {e}")
+        return
+    with w:
         if w.getframerate() != 16000 or w.getsampwidth() != 2 or w.getnchannels() != 1:
-            sys.exit("WAV 必须是 16kHz / 16bit / 单声道 (ffmpeg -i in.mp3 -ar 16000 -ac 1 -sample_fmt s16 out.wav)")
+            print("[错误] WAV 必须是 16kHz / 16bit / 单声道 (ffmpeg -i in.mp3 -ar 16000 -ac 1 -sample_fmt s16 out.wav)")
+            return
         while True:
             chunk = w.readframes(CHUNK_BYTES // 2)
             if not chunk:
