@@ -41,6 +41,10 @@ def load_key(config_path):
 
 def find_ffmpeg():
     import shutil
+    # 便携版优先:脚本目录下 bin/ffmpeg.exe
+    local = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bin", "ffmpeg.exe")
+    if os.path.exists(local):
+        return local
     if shutil.which("ffmpeg"):
         return "ffmpeg"
     for p in (r"E:\Program Files\Youyi\ffmpeg.exe",
@@ -52,6 +56,10 @@ def find_ffmpeg():
 
 def find_mpv():
     import shutil
+    # 便携版优先:脚本目录下 bin/ffmpeg.exe
+    local = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bin", "mpv.exe")
+    if os.path.exists(local):
+        return local
     if shutil.which("mpv"):
         return "mpv"
     for p in (r"E:\Program Files\Youyi\mpv.exe",
