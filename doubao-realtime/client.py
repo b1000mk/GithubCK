@@ -197,7 +197,7 @@ def make_request(event, session_id, seq, cfg, audio_bytes=b""):
     return req
 
 
-async def handle_response(ws, out_pcm):
+async def handle_response(ws, out_pcm, playback=None):
     """接收服务端事件直到会话结束"""
     async for raw in ws:
         resp = TranslateResponse()
@@ -215,6 +215,9 @@ async def handle_response(ws, out_pcm):
             print(f"[原文] {resp.text}")
         elif ev == EVENTS["TTSResponse"] and resp.data:
             out_pcm.write(resp.data)
+            if playback and playback.stdin:
+                playback.stdin.write(resp.data)
+                await playback.stdin.drain()
         elif ev == EVENTS["UsageResponse"]:
             print(f"[用量] {resp.response_meta.Message}")
         elif ev == EVENTS["SessionFinished"]:
@@ -271,6 +274,17 @@ def find_ffmpeg():
     sys.exit("找不到 ffmpeg（-mic 模式需要），请用 --ffmpeg 指定路径")
 
 
+def find_mpv():
+    import shutil
+    if shutil.which("mpv"):
+        return "mpv"
+    for p in (r"E:\Program Files\Youyi\mpv.exe",
+              r"E:\SteamLibrary\steamapps\common\Youyi\mpv.exe"):
+        if os.path.exists(p):
+            return p
+    return None
+
+
 async def main():
     ap = argparse.ArgumentParser(description="豆包 AST v4 实时翻译最小客户端")
     ap.add_argument("--config", default="config.json")
@@ -282,6 +296,8 @@ async def main():
     ap.add_argument("--tgt", default="en")
     ap.add_argument("--mode", default="s2t", choices=["s2t", "s2s"])
     ap.add_argument("--out-pcm", default="translated_audio.pcm", help="s2s 模式下合成语音输出")
+    ap.add_argument("--playback-device", default="wasapi/{a26cc4e6-946b-43b1-9b74-f2ca99400394}",
+                    help="s2s 合成语音实时播放目标（mpv 设备名；默认 CABLE-A Input 注入游戏）")
     args = ap.parse_args()
 
     cfg = load_config(args.config)
@@ -316,7 +332,24 @@ async def main():
                 print(f"[协议] 建联前事件: {resp.event}")
 
             with open(args.out_pcm, "wb") as out_pcm:
-                receiver = asyncio.create_task(handle_response(ws, out_pcm))
+                playback = None
+                if cfg.get("mode") == "s2s":
+                    mpv = find_mpv()
+                    if mpv:
+                        playback = await asyncio.create_subprocess_exec(
+                            mpv, "--no-terminal", "--no-video", "--cache=no",
+                            "--really-quiet", "--demuxer=rawaudio",
+                            "--demuxer-rawaudio-format=s16le",
+                            "--demuxer-rawaudio-rate=16000",
+                            "--demuxer-rawaudio-channels=1",
+                            "--audio-device=" + args.playback_device, "-",
+                            stdin=asyncio.subprocess.PIPE,
+                            stdout=asyncio.subprocess.DEVNULL,
+                            stderr=asyncio.subprocess.DEVNULL)
+                        print(f"[播放] 合成语音将实时播放到: {args.playback_device}")
+                    else:
+                        print("[提示] 未找到 mpv，合成语音仅保存文件")
+                receiver = asyncio.create_task(handle_response(ws, out_pcm, playback))
                 if args.mic:
                     ff = args.ffmpeg or find_ffmpeg()
                     feeder = asyncio.create_task(feed_mic(ws, session_id, cfg, ff, args.mic_device, seq))
@@ -330,6 +363,15 @@ async def main():
                     await asyncio.wait_for(receiver, timeout=10)
                 except asyncio.TimeoutError:
                     print("[提示] 等待服务端收尾超时")
+                if playback:
+                    try:
+                        playback.stdin.close()
+                    except Exception:
+                        pass
+                    try:
+                        await asyncio.wait_for(playback.wait(), timeout=5)
+                    except Exception:
+                        playback.kill()
     except websockets.exceptions.InvalidStatus as e:
         resp = getattr(e, "response", None)
         print(f"[失败] WebSocket 升级被拒绝 (HTTP {getattr(resp, 'status_code', '?')})")
