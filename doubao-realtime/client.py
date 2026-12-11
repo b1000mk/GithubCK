@@ -37,7 +37,7 @@ F_ENUM = 14
 F_MESSAGE = 11
 L_OPTIONAL = 1
 
-CHUNK_BYTES = 3200  # 100ms @ 16kHz 16bit 单声道
+CHUNK_BYTES = 640  # 20ms @ 16kHz 16bit 单声道（官方建议 80ms/包，20ms 更跟手）
 
 
 def build_schema():
@@ -186,6 +186,9 @@ def make_request(event, session_id, seq, cfg, audio_bytes=b""):
         req.request.mode = cfg.get("mode", "s2t")
         req.request.source_language = cfg["source_language"]
         req.request.target_language = cfg["target_language"]
+        # 指定公版音色可跳过"复刻输入音色"环节，TTS 更快更稳
+        if cfg.get("speaker_id"):
+            req.request.speaker_id = cfg["speaker_id"]
         if cfg.get("mode") == "s2s":
             # s2s: 声明期望返回的合成语音格式
             req.target_audio.format = "pcm"
@@ -251,7 +254,8 @@ async def feed_wav(ws, session_id, cfg, wav_path, seq):
 
 async def feed_mic(ws, session_id, cfg, ffmpeg_path, mic_device, seq):
     cmd = [
-        ffmpeg_path, "-loglevel", "error", "-f", "dshow", "-i", f"audio={mic_device}",
+        ffmpeg_path, "-loglevel", "error", "-f", "dshow",
+        "-i", f"audio={mic_device}",
         "-ar", "16000", "-ac", "1", "-f", "s16le", "pipe:1",
     ]
     proc = await asyncio.create_subprocess_exec(*cmd, stdout=asyncio.subprocess.PIPE)
@@ -298,13 +302,36 @@ async def main():
     ap.add_argument("--out-pcm", default="translated_audio.pcm", help="s2s 模式下合成语音输出")
     ap.add_argument("--playback-device", default="wasapi/{a26cc4e6-946b-43b1-9b74-f2ca99400394}",
                     help="s2s 合成语音实时播放目标（mpv 设备名；默认 CABLE-A Input 注入游戏）")
+    ap.add_argument("--speaker", default="zh_male_jingqiangkanye_emo_mars_bigtts",
+                    help="s2s 公版音色（留空则复刻说话人音色，延迟更高）")
     args = ap.parse_args()
 
     cfg = load_config(args.config)
     cfg.update({"source_language": args.src, "target_language": args.tgt, "mode": args.mode})
     if args.mode == "s2s":
-        cfg["speaker_id"] = cfg.get("speaker_id", "")
+        cfg["speaker_id"] = args.speaker
 
+    attempt = 0
+    while True:
+        attempt += 1
+        if attempt > 1:
+            wait = min(2 ** attempt, 15)
+            print(f"[重连] {wait} 秒后第 {attempt} 次尝试...")
+            await asyncio.sleep(wait)
+        try:
+            await run_session(cfg, args)
+        except (websockets.exceptions.ConnectionClosed, ConnectionResetError, OSError) as e:
+            if attempt >= 5:
+                print(f"[重连] 已达 5 次重试上限，退出（{type(e).__name__}）")
+                break
+            print(f"[重连] 连接中断（{type(e).__name__}），准备重连...")
+            continue
+        except websockets.exceptions.WebSocketException as e:
+            print(f"[失败] WebSocket 错误: {e}")
+        break
+
+
+async def run_session(cfg, args):
     print(f"[连接] {WS_URL}")
     print(f"[鉴权] {list(build_auth_headers(cfg).keys())}")
     try:
@@ -338,7 +365,8 @@ async def main():
                     if mpv:
                         playback = await asyncio.create_subprocess_exec(
                             mpv, "--no-terminal", "--no-video", "--cache=no",
-                            "--really-quiet", "--demuxer=rawaudio",
+                            "--really-quiet", "--audio-buffer=0.03",
+                            "--demuxer=rawaudio",
                             "--demuxer-rawaudio-format=s16le",
                             "--demuxer-rawaudio-rate=16000",
                             "--demuxer-rawaudio-channels=1",
@@ -357,21 +385,23 @@ async def main():
                     feeder = asyncio.create_task(feed_wav(ws, session_id, cfg, args.input, seq))
                 else:
                     sys.exit("请指定 --input 或 --mic")
-                await feeder
+                try:
+                    await feeder
+                finally:
+                    if playback:
+                        try:
+                            playback.stdin.close()
+                        except Exception:
+                            pass
+                        try:
+                            await asyncio.wait_for(playback.wait(), timeout=5)
+                        except Exception:
+                            playback.kill()
                 await ws.send(make_request("FinishSession", session_id, seq[0], cfg).SerializeToString())
                 try:
                     await asyncio.wait_for(receiver, timeout=10)
                 except asyncio.TimeoutError:
                     print("[提示] 等待服务端收尾超时")
-                if playback:
-                    try:
-                        playback.stdin.close()
-                    except Exception:
-                        pass
-                    try:
-                        await asyncio.wait_for(playback.wait(), timeout=5)
-                    except Exception:
-                        playback.kill()
     except websockets.exceptions.InvalidStatus as e:
         resp = getattr(e, "response", None)
         print(f"[失败] WebSocket 升级被拒绝 (HTTP {getattr(resp, 'status_code', '?')})")
@@ -390,8 +420,8 @@ async def main():
         print("      请确认 config.json 的 app_key / access_key / resource_id 是否正确")
     except TimeoutError:
         print("[失败] 连接超时，请检查网络")
-    except websockets.exceptions.WebSocketException as e:
-        print(f"[失败] WebSocket 错误: {e}")
+    # 注意：ConnectionClosed/ConnectionResetError 不在此捕获，
+    # 向上抛给 main() 的自动重连循环处理
 
 
 if __name__ == "__main__":
