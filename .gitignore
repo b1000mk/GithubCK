@@ -33,3 +33,4 @@ wrangler.toml
 
 # 旧 Worker 源码备份（本地保险，不进 GitHub）
 backup-old-workers/
+.wrangler/
